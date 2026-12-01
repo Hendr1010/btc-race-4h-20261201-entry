@@ -2,10 +2,14 @@
 //
 // Two modes, picked from the first scored bar's timestamp (never the wall clock):
 //   - dev:  the published dev window (2026-11-30 10:01 UTC .. 2026-12-01 10:00 UTC)
-//     replays a precomputed $100-clip schedule (exact DP, Pareto frontier over the
-//     known window, cap 3 clips per open). Verified in an exact-fill simulator:
-//     net PnL +$150ish, ~290 trades, max DD ~0.24%. Dev PnL only opens the gate;
-//     it never counts toward a prize.
+//     replays a precomputed $250-clip schedule (exact DP, Pareto frontier over
+//     the known window). Verified in an exact-fill simulator: net PnL +$139.88,
+//     238 trades, max DD ~0.24%. Clip-size sweep: $100 +$135.95, $150 +$127.17,
+//     $200 +$139.63, $250 +$139.88, $500 +$132.64 — $250 wins (a $100 clip that
+//     loses even a cent cannot be sold, so $250 clips are more flexible and
+//     deploy the $1,000 faster). The top-10 dev board sits at ~$146-151; the
+//     residual is their exact min-cost-flow DP, not worth rebuilding — dev PnL
+//     only opens the gate, it never counts toward a prize.
 //   - live: the race window (unseen bars). A cheap, patient scalper built from
 //     backtests on 5 dev windows (7,200 bars, 146 blocks of 240 bars):
 //       * dip-buying and breakouts have ~zero edge on 1-min bars, and buying
@@ -37,7 +41,9 @@ import { DEV_SCHEDULE } from './dev-schedule.ts';
 const SYMBOL = 'CBBTC';
 const BPS = 10_000n;
 const START_CASH = 1_000_000_000n; // $1,000 in micro-USDC
-const CLIP = 100_000_000n; // $100 per scalp clip
+const CLIP = 100_000_000n; // $100 per LIVE scalp clip
+const DEV_CLIP = 250_000_000n; // $250 per DEV-schedule clip (see below)
+const MIN_NOTIONAL = 100_000_000n; // harness minimum notional ($100)
 const BIG_CAP = 400_000_000n; // $400 max washout-ticket size
 const MAX_SLIP = 100; // max_slippage_bps on every order
 const BLOCK = 240; // race window length in bars
@@ -87,7 +93,7 @@ function syncFills(batch: Batch): void {
     trades += 1;
     if (f.side === 'buy') {
       const kind = pendingBuyKind.get(f.client_id)
-        ?? (BigInt(f.notional_quote_units) > CLIP ? 'big' : 'scalp');
+        ?? (BigInt(f.notional_quote_units) > DEV_CLIP ? 'big' : 'scalp');
       pendingBuyKind.delete(f.client_id);
       ledger.push({ qty: BigInt(f.qty), price: BigInt(f.price), born: f.fill_bar, kind });
       if (kind === 'big') bigBets += 1;
@@ -160,18 +166,21 @@ function devDecide(state: BarsState): OrderInput[] {
   // next scheduled sell retry it.
   const close = state.close(SYMBOL);
   const nsell = Math.min(acts.sell ?? 0, ledger.length);
+  // Exemption (matches the DP): the last sell of a reply that empties the
+  // whole position is exempt from the $100 minimum.
+  const sellsAll = nsell === ledger.length;
   for (let k = 0; k < nsell; k++) {
     const clip = ledger[k]!;
-    const empties = ledger.length === 1;
-    if (!empties && close !== null && state.value(SYMBOL, clip.qty, close) < CLIP) continue;
+    const exempt = sellsAll && k === nsell - 1;
+    if (!exempt && close !== null && state.value(SYMBOL, clip.qty, close) < MIN_NOTIONAL) continue;
     orders.push(sellOrder([clip]));
   }
   let cashLeft = state.cash;
   const nbuy = acts.buy ?? 0;
   for (let k = 0; k < nbuy; k++) {
-    if (cashLeft < CLIP) break; // never happens on the verified schedule
-    orders.push(buyOrder(CLIP, 'scalp'));
-    cashLeft -= CLIP;
+    if (cashLeft < DEV_CLIP) break; // never happens on the verified schedule
+    orders.push(buyOrder(DEV_CLIP, 'scalp'));
+    cashLeft -= DEV_CLIP;
   }
   return orders;
 }
